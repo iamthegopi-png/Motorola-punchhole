@@ -36,6 +36,22 @@
                 android:value="punch_hole_companion_animation" />
         </service>
 
+        <service
+            android:name=".CompanionWatchdogJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
+            android:name=".CompanionTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_app_logo"
+            android:label="Punch Companion"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".CompanionBootReceiver"
             android:enabled="true"
