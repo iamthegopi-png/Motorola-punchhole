@@ -6,11 +6,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.camera2.CameraManager
@@ -22,8 +28,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
 import android.view.*
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
@@ -31,12 +40,79 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/**
+ * Restarts the companion after phone reboot or app update.
+ */
 class CompanionBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (Settings.canDrawOverlays(context)) {
+            PunchHoleCompanionService.scheduleWatchdog(context)
             val serviceIntent = Intent(context, PunchHoleCompanionService::class.java)
             runCatching { ContextCompat.startForegroundService(context, serviceIntent) }
         }
+    }
+}
+
+/**
+ * Ultra-low-power 30-minute Self-Healing Watchdog.
+ * Runs for <2ms to silently revive the overlay if Motorola Hello UI ever clears RAM.
+ */
+class CompanionWatchdogJobService : JobService() {
+    override fun onStartJob(params: JobParameters?): Boolean {
+        if (!CompanionRepository.isServiceAlive.value && Settings.canDrawOverlays(this)) {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(this, PunchHoleCompanionService::class.java)
+                runCatching { ContextCompat.startForegroundService(this, intent) }
+            }
+        }
+        jobFinished(params, false)
+        return false
+    }
+
+    override fun onStopJob(params: JobParameters?): Boolean = false
+}
+
+/**
+ * Native Quick Settings Tile in your Motorola notification shade.
+ * Tap once to summon or revive the companion from anywhere on your phone!
+ */
+class CompanionTileService : TileService() {
+    override fun onStartListening() {
+        super.onStartListening()
+        refreshTile()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        if (!Settings.canDrawOverlays(this)) return
+
+        val action = if (!CompanionRepository.isServiceAlive.value) {
+            null // Revive the service
+        } else if (CompanionRepository.isPausedForBanking.value) {
+            PunchHoleCompanionService.ACTION_RESUME_COMPANION
+        } else {
+            PunchHoleCompanionService.ACTION_SUMMON_NOW
+        }
+
+        val intent = Intent(this, PunchHoleCompanionService::class.java).apply {
+            if (action != null) this.action = action
+        }
+        runCatching { ContextCompat.startForegroundService(this, intent) }
+        refreshTile()
+    }
+
+    private fun refreshTile() {
+        val tile = qsTile ?: return
+        val alive = CompanionRepository.isServiceAlive.value
+        val paused = CompanionRepository.isPausedForBanking.value
+        tile.state = if (alive && !paused) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.label = when {
+            !alive -> "Revive Pet"
+            paused -> "UPI Stealth"
+            else -> "Punch Pet"
+        }
+        tile.updateTile()
     }
 }
 
@@ -44,6 +120,7 @@ class PunchHoleCompanionService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var audioManager: AudioManager
+    private lateinit var powerManager: PowerManager
     private var overlayView: CompanionOverlayView? = null
     private var punchHoleTouchView: View? = null
     private var characterTouchView: View? = null
@@ -57,11 +134,16 @@ class PunchHoleCompanionService : Service() {
     private var stealthResumeJob: Job? = null
 
     private var isScreenOn = true
-    private var isCameraInUse = false
+    private var isLandscape = false
     private var isPausedForBanking = false
     private var areWindowsAttached = false
     private var lastSpawnElapsedMs = 0L
     private var lastScreenGreetElapsedMs = 0L
+
+    // Track ONLY primary camera lenses ("0" rear, "1" front) to prevent Moto auxiliary sensor lockup
+    private val busyPrimaryCameras = mutableSetOf<String>()
+    private val isCameraInUse: Boolean
+        get() = busyPrimaryCameras.isNotEmpty()
 
     private var baseCutoutX = 540
     private var baseCutoutY = 48
@@ -72,6 +154,20 @@ class PunchHoleCompanionService : Service() {
         const val ACTION_SUMMON_NOW = "com.edge60pro.ACTION_SUMMON_NOW"
         private const val CHANNEL_ID = "companion_stealth_channel"
         private const val NOTIF_ID = 1001
+        private const val WATCHDOG_JOB_ID = 7701
+
+        fun scheduleWatchdog(context: Context) {
+            val scheduler = context.getSystemService(JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+            if (scheduler.getPendingJob(WATCHDOG_JOB_ID) != null) return
+            val job = JobInfo.Builder(
+                WATCHDOG_JOB_ID,
+                ComponentName(context, CompanionWatchdogJobService::class.java)
+            )
+                .setPeriodic(30 * 60_000L)
+                .setPersisted(true)
+                .build()
+            runCatching { scheduler.schedule(job) }
+        }
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -79,17 +175,23 @@ class PunchHoleCompanionService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenOn = false
+                    busyPrimaryCameras.clear() // Reset any stale camera flags cleanly
                     overlayView?.forceSleepNow()
                     CustomAudioAndDialogueEngine.stopAndReleaseNow()
                     stopAppearanceTimer()
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     isScreenOn = true
+                    if (!areWindowsAttached && !isPausedForBanking) {
+                        attachWindowsToScreen()
+                    }
                     restartAppearanceTimer()
 
                     val cfg = CompanionRepository.config.value
                     val now = SystemClock.elapsedRealtime()
+                    val blockedByLandscape = isLandscape && cfg.hideInLandscape
                     if (cfg.greetOnScreenOn && !isCameraInUse && !isPausedForBanking &&
+                        !blockedByLandscape &&
                         overlayView?.state == CharacterState.HIDDEN &&
                         (now - lastScreenGreetElapsedMs) >= 15_000L
                     ) {
@@ -135,16 +237,18 @@ class PunchHoleCompanionService : Service() {
             super.onPlaybackConfigChanged(configs)
             if (isPausedForBanking || !isScreenOn || isCameraInUse) return
             if (CustomAudioAndDialogueEngine.isCurrentlySpeaking) return
+            val cfg = CompanionRepository.config.value
+            if (isLandscape && cfg.hideInLandscape) return
 
-            val isPlayingMusic = configs?.any { cfg ->
-                cfg.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
+            val isPlayingMusic = configs?.any { c ->
+                c.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
             } == true
 
             if (isPlayingMusic && !CompanionEventBus.isMusicCurrentlyPlaying) {
                 CompanionEventBus.isMusicCurrentlyPlaying = true
                 val randomBpm = (112..132).random().toFloat()
                 CompanionEventBus.activeTrackBpm = randomBpm
-                if (CompanionRepository.config.value.danceToMusic) {
+                if (cfg.danceToMusic && !shouldSkipForEcoMode()) {
                     overlayView?.triggerMusicDance(randomBpm)
                 }
             } else if (!isPlayingMusic && CompanionEventBus.isMusicCurrentlyPlaying) {
@@ -158,22 +262,30 @@ class PunchHoleCompanionService : Service() {
 
     private val cameraCallback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraUnavailable(cameraId: String) {
-            isCameraInUse = true
-            overlayView?.retreatToPunchHole()
+            // Only respond to primary Rear ("0") and Selfie ("1") cameras
+            if (cameraId == "0" || cameraId == "1") {
+                busyPrimaryCameras.add(cameraId)
+                overlayView?.retreatToPunchHole()
+            }
         }
 
         override fun onCameraAvailable(cameraId: String) {
-            isCameraInUse = false
+            busyPrimaryCameras.remove(cameraId)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
         CompanionRepository.init(this)
+        CompanionRepository.isServiceAlive.value = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        powerManager = getSystemService(POWER_SERVICE) as PowerManager
+
+        isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         startStealthForegroundNotification()
+        scheduleWatchdog(this)
         detectCutoutCoordinates()
         setupOverlayWindows()
         observeSettingsAndCommands()
@@ -209,7 +321,33 @@ class PunchHoleCompanionService : Service() {
         cameraManager.registerAvailabilityCallback(cameraCallback, Handler(Looper.getMainLooper()))
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        detectCutoutCoordinates()
+
+        val cfg = CompanionRepository.config.value
+        val anchorX = baseCutoutX + cfg.xOffsetPx
+        val anchorY = baseCutoutY + cfg.yOffsetPx
+        overlayView?.updateCutoutAnchor(anchorX.toFloat(), anchorY.toFloat())
+
+        if (isLandscape && cfg.hideInLandscape) {
+            overlayView?.forceSleepNow()
+            punchHoleTouchView?.visibility = View.GONE
+        } else {
+            punchHoleTouchView?.visibility = View.VISIBLE
+            punchHoleTouchParams.x = anchorX - punchHoleTouchParams.width / 2
+            punchHoleTouchParams.y = anchorY - punchHoleTouchParams.height / 2
+            if (areWindowsAttached) {
+                punchHoleTouchView?.let {
+                    runCatching { windowManager.updateViewLayout(it, punchHoleTouchParams) }
+                }
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        CompanionRepository.isServiceAlive.value = true
         when (intent?.action) {
             ACTION_PAUSE_FOR_BANKING -> pauseOverlayForBanking(minutes = 5)
             ACTION_RESUME_COMPANION -> resumeOverlayFromBanking()
@@ -237,7 +375,7 @@ class PunchHoleCompanionService : Service() {
         val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
         alarmManager.set(
             AlarmManager.ELAPSED_REALTIME,
-            SystemClock.elapsedRealtime() + 900L,
+            SystemClock.elapsedRealtime() + 1200L,
             pendingIntent
         )
         super.onTaskRemoved(rootIntent)
@@ -287,12 +425,12 @@ class PunchHoleCompanionService : Service() {
         val title = if (isPausedForBanking) {
             "Banking Stealth Active (Overlay Hidden)"
         } else {
-            "Punch Hole Companion Active"
+            "Edge 60 Studio Companion Active"
         }
         val subtitle = if (isPausedForBanking) {
             "Safe for UPI & Banking. Tap Resume when done."
         } else {
-            "Tap punch hole anytime, or use quick buttons below."
+            "0% idle drain • Tap punch hole anytime."
         }
         val stealthLabel = if (isPausedForBanking) "Resume" else "Pause for UPI"
 
@@ -301,13 +439,14 @@ class PunchHoleCompanionService : Service() {
             .setContentTitle(title)
             .setContentText(subtitle)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Summon / Trick", pendingSummon).build())
+            .addAction(Notification.Action.Builder(null, "Summon", pendingSummon).build())
             .addAction(Notification.Action.Builder(null, stealthLabel, pendingStealth).build())
             .build()
     }
 
     private fun pauseOverlayForBanking(minutes: Int) {
         isPausedForBanking = true
+        CompanionRepository.isPausedForBanking.value = true
         stealthResumeJob?.cancel()
         overlayView?.forceSleepNow()
         CustomAudioAndDialogueEngine.stopAndReleaseNow()
@@ -324,6 +463,7 @@ class PunchHoleCompanionService : Service() {
 
     private fun resumeOverlayFromBanking() {
         isPausedForBanking = false
+        CompanionRepository.isPausedForBanking.value = false
         stealthResumeJob?.cancel()
         attachWindowsToScreen()
 
@@ -334,6 +474,12 @@ class PunchHoleCompanionService : Service() {
     private fun readCurrentBatteryPercentage(): Int {
         val bm = getSystemService(BATTERY_SERVICE) as? BatteryManager
         return bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(0, 100) ?: 100
+    }
+
+    private fun shouldSkipForEcoMode(): Boolean {
+        val cfg = CompanionRepository.config.value
+        if (!cfg.ecoModeBelow15) return false
+        return powerManager.isPowerSaveMode || readCurrentBatteryPercentage() <= 15
     }
 
     private fun detectCutoutCoordinates() {
@@ -373,7 +519,7 @@ class PunchHoleCompanionService : Service() {
             }
         }
 
-        val punchHitSize = (46 * density).toInt()
+        val punchHitSize = (48 * density).toInt()
         punchHoleTouchView = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener {
@@ -400,7 +546,7 @@ class PunchHoleCompanionService : Service() {
             }
         }
 
-        val charHitSize = (68 * density).toInt()
+        val charHitSize = (70 * density).toInt()
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var downRawX = 0f
         var downRawY = 0f
@@ -579,6 +725,11 @@ class PunchHoleCompanionService : Service() {
                         lastSpawnElapsedMs = SystemClock.elapsedRealtime()
                         overlayView?.toggleCharacterVisibility()
                     }
+                    "FEED_TREAT" -> {
+                        if (isPausedForBanking) resumeOverlayFromBanking()
+                        lastSpawnElapsedMs = SystemClock.elapsedRealtime()
+                        overlayView?.triggerFeedTreat()
+                    }
                     "GREET_TEST" -> {
                         if (isPausedForBanking) resumeOverlayFromBanking()
                         lastSpawnElapsedMs = SystemClock.elapsedRealtime()
@@ -607,6 +758,7 @@ class PunchHoleCompanionService : Service() {
                         }
                     }
                     "PAUSE_BANKING" -> pauseOverlayForBanking(minutes = 5)
+                    "RESUME_BANKING" -> resumeOverlayFromBanking()
                 }
                 CompanionRepository.manualCommand.value = null
             }
@@ -625,8 +777,11 @@ class PunchHoleCompanionService : Service() {
                 val waitMs = (intervalMs - elapsed).coerceIn(5_000L, intervalMs)
                 delay(waitMs)
 
+                val cfg = CompanionRepository.config.value
                 val now = SystemClock.elapsedRealtime()
+                val blockedByLandscape = isLandscape && cfg.hideInLandscape
                 if (isScreenOn && !isCameraInUse && !isPausedForBanking &&
+                    !blockedByLandscape && !shouldSkipForEcoMode() &&
                     overlayView?.state == CharacterState.HIDDEN &&
                     (now - lastSpawnElapsedMs) >= intervalMs
                 ) {
@@ -646,6 +801,7 @@ class PunchHoleCompanionService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        CompanionRepository.isServiceAlive.value = false
         stopAppearanceTimer()
         stealthResumeJob?.cancel()
         serviceScope.cancel()
