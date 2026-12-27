@@ -17,49 +17,88 @@ import java.util.Calendar
 
 enum class CharacterSkin(
     val displayName: String,
+    val tagline: String,
+    val emoji: String,
     val ropeColor: Int,
     val ropeBraidColor: Int,
     val bodyColor: Int,
     val secondaryColor: Int,
     val accentColor: Int,
-    val eyeColor: Int
+    val eyeColor: Int,
+    val auraColor: Int
 ) {
     MOCHI_CAT(
-        displayName = "Mochi the Cat",
+        displayName = "Mochi Cat",
+        tagline = "Playful Calico",
+        emoji = "🐱",
         ropeColor = Color.parseColor("#F4A261"),
         ropeBraidColor = Color.parseColor("#E76F51"),
         bodyColor = Color.parseColor("#FFF8F0"),
         secondaryColor = Color.parseColor("#FFB5A7"),
         accentColor = Color.parseColor("#F77F00"),
-        eyeColor = Color.parseColor("#2B2D42")
+        eyeColor = Color.parseColor("#2B2D42"),
+        auraColor = Color.parseColor("#FF9F68")
     ),
     SHADOW_NINJA(
-        displayName = "Kuro the Ninja",
+        displayName = "Kuro Ninja",
+        tagline = "Stealth Acrobat",
+        emoji = "🥷",
         ropeColor = Color.parseColor("#E2C08D"),
         ropeBraidColor = Color.parseColor("#B58E58"),
         bodyColor = Color.parseColor("#222738"),
         secondaryColor = Color.parseColor("#FFE0B2"),
         accentColor = Color.parseColor("#FF3366"),
-        eyeColor = Color.parseColor("#00F5D4")
+        eyeColor = Color.parseColor("#00F5D4"),
+        auraColor = Color.parseColor("#FF3366")
     ),
     ASTRO_BOT(
-        displayName = "Astro Neko-Bot",
+        displayName = "Astro Bot",
+        tagline = "Zero-G Companion",
+        emoji = "🤖",
         ropeColor = Color.parseColor("#90E0EF"),
         ropeBraidColor = Color.parseColor("#00B4D8"),
         bodyColor = Color.parseColor("#F8F9FA"),
         secondaryColor = Color.parseColor("#1B1F3B"),
         accentColor = Color.parseColor("#FFBE0B"),
-        eyeColor = Color.parseColor("#00F5D4")
+        eyeColor = Color.parseColor("#00F5D4"),
+        auraColor = Color.parseColor("#00D4FF")
     ),
     KITSUNE_SPIRIT(
         displayName = "Kitsune Fox",
+        tagline = "Lucky Spirit",
+        emoji = "🦊",
         ropeColor = Color.parseColor("#95D5B2"),
         ropeBraidColor = Color.parseColor("#52B788"),
         bodyColor = Color.parseColor("#FF7B00"),
         secondaryColor = Color.parseColor("#FFF3B0"),
         accentColor = Color.parseColor("#FFD166"),
-        eyeColor = Color.parseColor("#3C096C")
+        eyeColor = Color.parseColor("#3C096C"),
+        auraColor = Color.parseColor("#FF9E00")
+    ),
+    DRACO_DRAGON(
+        displayName = "Draco Dragon",
+        tagline = "Celestial Wings",
+        emoji = "🐉",
+        ropeColor = Color.parseColor("#C77DFF"),
+        ropeBraidColor = Color.parseColor("#9D4EDD"),
+        bodyColor = Color.parseColor("#5A189A"),
+        secondaryColor = Color.parseColor("#E0AAFF"),
+        accentColor = Color.parseColor("#FFD166"),
+        eyeColor = Color.parseColor("#00F5D4"),
+        auraColor = Color.parseColor("#C77DFF")
     )
+}
+
+enum class AmbientEnvironment(
+    val displayName: String,
+    val subtitle: String,
+    val emoji: String
+) {
+    AUTO_TIME("Auto Atmosphere", "Matches time of day", "✨"),
+    SAKURA("Sakura Breeze", "Floating pink petals", "🌸"),
+    FIREFLIES("Night Fireflies", "Warm golden glow", "🌟"),
+    SNOW("Winter Snow", "Soft crystal flakes", "❄️"),
+    MINIMAL("Ultra-Eco", "Zero ambient particles", "🍃")
 }
 
 data class CompanionConfig(
@@ -75,11 +114,34 @@ data class CompanionConfig(
     val reactToNotifications: Boolean = true,
     val danceToMusic: Boolean = true,
     val autoSwapCharacters: Boolean = true,
+    val hideInLandscape: Boolean = true,
+    val ecoModeBelow15: Boolean = true,
+    val environment: AmbientEnvironment = AmbientEnvironment.AUTO_TIME,
+    val bondXp: Int = 25,
+    val tricksCount: Int = 0,
     val xOffsetPx: Int = 0,
     val yOffsetPx: Int = 0,
     val skin: CharacterSkin = CharacterSkin.MOCHI_CAT,
     val customAssetRevision: Int = 0
-)
+) {
+    val bondLevel: Int
+        get() = (bondXp / 100 + 1).coerceIn(1, 50)
+
+    val bondLevelProgress: Float
+        get() = (bondXp % 100) / 100f
+
+    val bondRankTitle: String
+        get() = when {
+            bondLevel >= 10 -> "Cosmic Legend 👑"
+            bondLevel >= 5 -> "Bestie Forever 👑"
+            bondLevel >= 3 -> "Crown Partner 👑"
+            bondLevel >= 2 -> "Close Dost ✨"
+            else -> "New Buddy 🐾"
+        }
+
+    val hasGoldenCrown: Boolean
+        get() = bondLevel >= 3
+}
 
 object CustomAudioAndDialogueEngine {
     private const val VOICE_PREFS = "companion_custom_voice_prefs"
@@ -180,9 +242,7 @@ object CustomAudioAndDialogueEngine {
                 )
                 setDataSource(audioFile.absolutePath)
                 setVolume(vol, vol)
-                setOnCompletionListener {
-                    stopAndReleaseNow()
-                }
+                setOnCompletionListener { stopAndReleaseNow() }
                 setOnErrorListener { _, _, _ ->
                     stopAndReleaseNow()
                     true
@@ -208,9 +268,6 @@ object CustomAudioAndDialogueEngine {
         mediaPlayer = null
     }
 
-    /**
-     * Short, cute Hinglish Screen-On greetings (rotates weekly if custom text is blank).
-     */
     fun resolveScreenOnBubbleText(context: Context, skin: CharacterSkin, rawName: String): String {
         val name = rawName.trim().ifEmpty { "Dost" }
         val custom = getCustomDialogue(context, skin, isCharging = false)
@@ -223,7 +280,7 @@ object CustomAudioAndDialogueEngine {
             CharacterSkin.MOCHI_CAT -> listOf(
                 listOf("Kon-kon? $name hain kya? 🐾", "Meow~ Hi $name! 💕", "Aa gaye $name! ✨"),
                 listOf("Kya haal $name? 😺", "Meow! Miss kiya? 🐾", "Chalo masti karein! 🧶"),
-                listOf("Oho $name! Chai pi? ☕", "Cute smile $name! ✨", "Hi mere dost $name! 💕"),
+                listOf("Oho $name! Chai pi? ☕", "Cute smile $name! ✨", "Hi bestie $name! 💕"),
                 listOf("Purr~ Welcome $name! 🐾", "Super day $name! 🌟", "Kaise ho $name? 😸")
             )[weekIndex]
 
@@ -236,7 +293,7 @@ object CustomAudioAndDialogueEngine {
 
             CharacterSkin.ASTRO_BOT -> listOf(
                 listOf("Kon-kon? $name hain kya? 🤖", "Hi $name! Dil khush! 🚀", "Hello $name! ✨"),
-                listOf("100% Cute $name! 🤖", "Zero-G Salaam $name! 🚀", "Battery happy $name! ⚡"),
+                listOf("100% Cute $name! 🤖", "Zero-G Salaam $name! 🚀", "System happy $name! ⚡"),
                 listOf("Chamak rahe ho $name! 🌟", "Hi Captain $name! 🚀", "Kya haal $name? 🤖"),
                 listOf("Turbo Hi $name! ✨", "Best friend $name! 🪐", "Good vibes $name! 🤖")
             )[weekIndex]
@@ -247,13 +304,17 @@ object CustomAudioAndDialogueEngine {
                 listOf("Oho $name aa gaye! 🦊", "Smile karo $name! 🌸", "Good luck $name! 🔔"),
                 listOf("Hi pyare $name! 🦊", "Chalo khelein $name! ✨", "Kon-Kon $name! 🔔")
             )[weekIndex]
+
+            CharacterSkin.DRACO_DRAGON -> listOf(
+                listOf("Roar~ $name hain kya? 🐉", "Dragon ready $name! 🔥", "Hi Master $name! ✨"),
+                listOf("Flying high $name! 🐉", "Magic spark $name! ⚡", "Kya haal $name? 🌟"),
+                listOf("Swagat hai $name! 🐉", "Full power $name! 🔥", "Chalo udein $name! ✨"),
+                listOf("Super vibes $name! 🐉", "King $name aa gaye! 👑", "Roar~ Hello $name! 🔥")
+            )[weekIndex]
         }
         return pool.random()
     }
 
-    /**
-     * Short, cute Hinglish Charging lines.
-     */
     fun resolveChargingBubbleText(
         context: Context,
         skin: CharacterSkin,
@@ -269,47 +330,22 @@ object CustomAudioAndDialogueEngine {
         }
 
         return listOf(
-            "Charge dene ke liye Thank U! ⚡",
+            "Charge ke liye Thank U! ⚡",
             "Thank U $name! ($batteryPct%) 🔋",
             "Shukriya $name! Full power! ✨",
-            "Yummy energy! Thank U $name! ⚡"
+            "Yummy energy! Thank U! ⚡"
         ).random()
     }
 
-    /**
-     * Short, silent Hinglish conversations for tricks & idle hangouts (2-4 words).
-     */
     fun resolveSilentConversation(skin: CharacterSkin, rawName: String): String {
         val name = rawName.trim().ifEmpty { "Dost" }
         val weekIndex = Calendar.getInstance().get(Calendar.WEEK_OF_YEAR) % 4
-        val generalPool = listOf(
-            listOf(
-                "Sab badhiya $name? ✨",
-                "Paani pi lo $name! 💧",
-                "Mast hawa hai! 🍃",
-                "Jhoola time! 🎪"
-            ),
-            listOf(
-                "Mausam mast hai! 🌤️",
-                "Phone tilt karo! 🎢",
-                "Dekho mera stunt! ✨",
-                "Aaram kar lo $name! 👀"
-            ),
-            listOf(
-                "Kya chal raha hai? 📱",
-                "Kheench ke chhodo! 🚀",
-                "Makkhan phone hai! ⚡",
-                "Muskurao $name! 😊"
-            ),
-            listOf(
-                "Mera chhota ghar! 🏠",
-                "Tap pe trick! 🐾",
-                "Super hit din! 🌟",
-                "Chupchap chill~ 💕"
-            )
-        )[weekIndex]
-
-        return generalPool.random()
+        return listOf(
+            listOf("Sab badhiya $name? ✨", "Paani pi lo $name! 💧", "Mast hawa hai! 🍃", "Jhoola time! 🎪"),
+            listOf("Mausam mast hai! 🌤️", "Phone tilt karo! 🎢", "Dekho mera stunt! ✨", "Thoda chill karo! 👀"),
+            listOf("Kya chal raha hai? 📱", "Kheench ke chhodo! 🚀", "Makkhan display! ⚡", "Muskurao $name! 😊"),
+            listOf("Mera chhota ghar! 🏠", "Tap pe combo! 🐾", "Super hit din! 🌟", "Chupchap chill~ 💕")
+        )[weekIndex].random()
     }
 }
 
@@ -348,6 +384,8 @@ object CompanionRepository {
     private val _config = MutableStateFlow(CompanionConfig())
     val config: StateFlow<CompanionConfig> = _config
 
+    val isServiceAlive = MutableStateFlow(false)
+    val isPausedForBanking = MutableStateFlow(false)
     val manualCommand = MutableStateFlow<String?>(null)
 
     fun init(context: Context) {
@@ -356,6 +394,11 @@ object CompanionRepository {
         val resolvedSkin = runCatching {
             CharacterSkin.valueOf(savedSkinName ?: CharacterSkin.MOCHI_CAT.name)
         }.getOrDefault(CharacterSkin.MOCHI_CAT)
+
+        val savedEnvName = prefs.getString("environment", AmbientEnvironment.AUTO_TIME.name)
+        val resolvedEnv = runCatching {
+            AmbientEnvironment.valueOf(savedEnvName ?: AmbientEnvironment.AUTO_TIME.name)
+        }.getOrDefault(AmbientEnvironment.AUTO_TIME)
 
         _config.value = CompanionConfig(
             userName = prefs.getString("userName", "Gopi") ?: "Gopi",
@@ -370,10 +413,24 @@ object CompanionRepository {
             reactToNotifications = prefs.getBoolean("reactToNotifications", true),
             danceToMusic = prefs.getBoolean("danceToMusic", true),
             autoSwapCharacters = prefs.getBoolean("autoSwapCharacters", true),
+            hideInLandscape = prefs.getBoolean("hideInLandscape", true),
+            ecoModeBelow15 = prefs.getBoolean("ecoModeBelow15", true),
+            environment = resolvedEnv,
+            bondXp = prefs.getInt("bondXp", 25),
+            tricksCount = prefs.getInt("tricksCount", 0),
             xOffsetPx = prefs.getInt("xOffsetPx", 0),
             yOffsetPx = prefs.getInt("yOffsetPx", 0),
             skin = resolvedSkin
         )
+    }
+
+    fun awardBondXp(context: Context, xpGain: Int, countTrick: Boolean = false) {
+        update(context) { cfg ->
+            cfg.copy(
+                bondXp = (cfg.bondXp + xpGain).coerceAtMost(99999),
+                tricksCount = if (countTrick) cfg.tricksCount + 1 else cfg.tricksCount
+            )
+        }
     }
 
     fun update(context: Context, transform: (CompanionConfig) -> CompanionConfig) {
@@ -392,6 +449,11 @@ object CompanionRepository {
             putBoolean("reactToNotifications", updated.reactToNotifications)
             putBoolean("danceToMusic", updated.danceToMusic)
             putBoolean("autoSwapCharacters", updated.autoSwapCharacters)
+            putBoolean("hideInLandscape", updated.hideInLandscape)
+            putBoolean("ecoModeBelow15", updated.ecoModeBelow15)
+            putString("environment", updated.environment.name)
+            putInt("bondXp", updated.bondXp)
+            putInt("tricksCount", updated.tricksCount)
             putInt("xOffsetPx", updated.xOffsetPx)
             putInt("yOffsetPx", updated.yOffsetPx)
             putString("skin", updated.skin.name)
