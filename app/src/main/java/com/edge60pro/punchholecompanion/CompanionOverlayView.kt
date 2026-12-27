@@ -9,6 +9,7 @@ import android.hardware.SensorManager
 import android.view.Choreographer
 import android.view.View
 import androidx.annotation.RawRes
+import java.util.Calendar
 import kotlin.math.*
 import kotlin.random.Random
 
@@ -24,6 +25,7 @@ enum class CharacterState {
     TRICK_TARZAN_SWING,
     TRICK_UPSIDE_DOWN,
     TRICK_SMOKE_TELEPORT,
+    TRICK_FEED_TREAT,
     EDGE_WALKING,
     REACT_CHARGING_SURGE,
     REACT_LOW_BATTERY,
@@ -76,9 +78,15 @@ class CompanionOverlayView(
 
     private var ropeThicknessPx = 4.0f * density
     private var currentSkin: CharacterSkin = CharacterSkin.MOCHI_CAT
+    private var currentEnvironment: AmbientEnvironment = AmbientEnvironment.AUTO_TIME
     private var autoSwapEnabled: Boolean = true
+    private var hasGoldenCrown: Boolean = false
     private var swapIndex: Int = 0
     private var currentStretchRatio: Float = 1.0f
+
+    // Interactive Trick Combo Counter
+    private var comboCount: Int = 0
+    private var comboDecayTimer: Float = 0f
 
     private var lottieRig: LottieCharacterRig? = null
     private var currentBatteryPct = 100
@@ -88,7 +96,8 @@ class CompanionOverlayView(
     private var speechTimer: Float = 0f
     private var speechDuration: Float = 3.8f
 
-    private val maxParticles = 22
+    // Action Burst Particle Pool (24 slots, Zero GC)
+    private val maxParticles = 24
     private val partActive = BooleanArray(maxParticles)
     private val partX = FloatArray(maxParticles)
     private val partY = FloatArray(maxParticles)
@@ -98,11 +107,22 @@ class CompanionOverlayView(
     private val partLife = FloatArray(maxParticles)
     private val partMaxLife = FloatArray(maxParticles)
     private val partColor = IntArray(maxParticles)
-    private val partType = IntArray(maxParticles)
+    private val partType = IntArray(maxParticles) // 0=Star, 1=Heart, 2=Smoke, 3=ChargeOrb
+
+    // Ambient Environment Particle Pool (14 slots, active ONLY while visible = 0% idle drain)
+    private val maxAmbient = 14
+    private val ambX = FloatArray(maxAmbient)
+    private val ambY = FloatArray(maxAmbient)
+    private val ambPhase = FloatArray(maxAmbient)
+    private val ambSpeed = FloatArray(maxAmbient)
+    private val ambSize = FloatArray(maxAmbient)
+    private var ambientInitialized = false
 
     private val ropePath = Path()
     private val scarfOrTailPath = Path()
     private val earPath = Path()
+    private val wingPath = Path()
+    private val crownPath = Path()
     private val starPath = Path()
     private val lightningPath = Path()
     private val bodyRect = RectF()
@@ -149,6 +169,15 @@ class CompanionOverlayView(
     private val secondaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+    private val crownGoldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FFD166")
+    }
+
+    private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
 
     private val mouthInteriorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -203,6 +232,13 @@ class CompanionOverlayView(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
         color = Color.parseColor("#181A24")
+    }
+
+    private val comboTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 11.5f * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+        color = Color.parseColor("#FFD166")
     }
 
     private val cutoutRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -267,6 +303,8 @@ class CompanionOverlayView(
         rope.totalLengthPx = config.ropeLengthDp * density
         ropeThicknessPx = config.ropeThicknessDp * density
         autoSwapEnabled = config.autoSwapCharacters
+        currentEnvironment = config.environment
+        hasGoldenCrown = config.hasGoldenCrown
         currentSkin = config.skin
         swapIndex = CharacterSkin.values().indexOf(currentSkin).coerceAtLeast(0)
         syncSkinPaints(currentSkin)
@@ -285,6 +323,7 @@ class CompanionOverlayView(
         accentPaint.color = skin.accentColor
         eyePaint.color = skin.eyeColor
         tailStrokePaint.color = skin.bodyColor
+        cutoutRingPaint.color = skin.auraColor
     }
 
     private fun advanceCharacterIfAutoSwap() {
@@ -328,7 +367,7 @@ class CompanionOverlayView(
                     partX[i] = originX + (Random.nextFloat() - 0.5f) * 20f * density
                     partY[i] = originY + (Random.nextFloat() - 0.5f) * 20f * density
                     val angle = Random.nextFloat() * PI.toFloat() * 2f
-                    val speed = (18f + Random.nextFloat() * 48f) * density
+                    val speed = (18f + Random.nextFloat() * 52f) * density
                     partVx[i] = cos(angle) * speed
                     partVy[i] = sin(angle) * speed - 22f * density
                     partSize[i] = (if (type == 2) 12f else 6.5f) * density * (0.75f + Random.nextFloat() * 0.5f)
@@ -341,6 +380,19 @@ class CompanionOverlayView(
                 if (spawned >= count) break
             }
         }
+    }
+
+    private fun seedAmbientParticles() {
+        val spreadW = 140f * density
+        val spreadH = rope.totalLengthPx + 120f * density
+        for (i in 0 until maxAmbient) {
+            ambX[i] = rope.anchorX + (Random.nextFloat() - 0.5f) * spreadW * 2f
+            ambY[i] = rope.anchorY + Random.nextFloat() * spreadH
+            ambPhase[i] = Random.nextFloat() * 6.28f
+            ambSpeed[i] = (14f + Random.nextFloat() * 22f) * density
+            ambSize[i] = (3.5f + Random.nextFloat() * 4.0f) * density
+        }
+        ambientInitialized = true
     }
 
     fun toggleCharacterVisibility() {
@@ -360,7 +412,8 @@ class CompanionOverlayView(
             stateTimer = 0f
             idleDurationTarget = Random.nextFloat() * 8f + 16f
             rope.applyTipImpulse((Random.nextFloat() - 0.5f) * 18f * density, 10f * density)
-            emitParticleBurst(rope.anchorX, rope.anchorY + 12f * density, 6, 0, Color.parseColor("#00F5D4"))
+            emitParticleBurst(rope.anchorX, rope.anchorY + 12f * density, 7, 0, currentSkin.auraColor)
+            seedAmbientParticles()
         }
 
         val cfg = CompanionRepository.config.value
@@ -382,6 +435,30 @@ class CompanionOverlayView(
         startAnimationLoop()
     }
 
+    fun triggerFeedTreat() {
+        if (state == CharacterState.HIDDEN) {
+            advanceCharacterIfAutoSwap()
+            rope.resetToAnchor(rope.anchorX, rope.anchorY)
+            rope.deployedRatio = 0.9f
+            seedAmbientParticles()
+        }
+        state = CharacterState.TRICK_FEED_TREAT
+        stateTimer = 0f
+        portalScale = 1f
+        rope.applyTipImpulse(0f, -24f * density)
+        emitParticleBurst(charX, charY, 10, 1, Color.parseColor("#FF5C8D"))
+        val treatMsg = when (currentSkin) {
+            CharacterSkin.MOCHI_CAT -> "Yummy Fish! +15 XP 🐟"
+            CharacterSkin.SHADOW_NINJA -> "Mast Ramen! +15 XP 🍜"
+            CharacterSkin.ASTRO_BOT -> "Turbo Cell! +15 XP 🔋"
+            CharacterSkin.KITSUNE_SPIRIT -> "Sweet Mochi! +15 XP 🍡"
+            CharacterSkin.DRACO_DRAGON -> "Spicy Ember! +15 XP 🔥"
+        }
+        showSpeechBubble(treatMsg, durationSec = 4.0f)
+        CompanionRepository.awardBondXp(context, xpGain = 15, countTrick = true)
+        startAnimationLoop()
+    }
+
     fun retreatToPunchHole() {
         if (state == CharacterState.HIDDEN || state == CharacterState.CLIMBING_UP) return
         rope.isTipPinned = false
@@ -394,6 +471,11 @@ class CompanionOverlayView(
     fun triggerSingleTapTrick(allowEdgeWalk: Boolean) {
         if (state == CharacterState.HIDDEN || state == CharacterState.CLIMBING_UP) return
         stateTimer = 0f
+
+        // Update Trick Combo Chain + Award Bond XP
+        comboCount = if (comboDecayTimer > 0f) (comboCount + 1).coerceAtMost(99) else 1
+        comboDecayTimer = 4.5f
+        CompanionRepository.awardBondXp(context, xpGain = 5 + comboCount.coerceAtMost(5), countTrick = true)
 
         val nextTrick = if (state == CharacterState.EDGE_WALKING || state == CharacterState.TRICK_UPSIDE_DOWN) {
             CharacterState.TRICK_BACKFLIP
@@ -411,7 +493,7 @@ class CompanionOverlayView(
         }
 
         val name = CompanionRepository.config.value.userName.trim().ifEmpty { "Dost" }
-        emitParticleBurst(charX, charY, 5, 0, currentSkin.accentColor)
+        emitParticleBurst(charX, charY, 5 + comboCount.coerceAtMost(5), 0, currentSkin.accentColor)
 
         when (nextTrick) {
             CharacterState.TRICK_BACKFLIP -> {
@@ -481,7 +563,8 @@ class CompanionOverlayView(
 
         val stretch = rope.releaseSlingshot(velocityX, velocityY)
         stateTimer = 0f
-        emitParticleBurst(charX, charY, 7, 0, Color.parseColor("#FFBE0B"))
+        emitParticleBurst(charX, charY, 8, 0, Color.parseColor("#FFBE0B"))
+        CompanionRepository.awardBondXp(context, xpGain = 8, countTrick = true)
 
         if (stretch >= 1.65f && velocityY <= 400f) {
             state = CharacterState.SLINGSHOT_LAUNCH
@@ -501,6 +584,7 @@ class CompanionOverlayView(
             advanceCharacterIfAutoSwap()
             rope.resetToAnchor(rope.anchorX, rope.anchorY)
             rope.deployedRatio = 0.85f
+            seedAmbientParticles()
         } else {
             rope.deployedRatio = 1.0f
         }
@@ -539,6 +623,7 @@ class CompanionOverlayView(
             advanceCharacterIfAutoSwap()
             rope.resetToAnchor(rope.anchorX, rope.anchorY)
             rope.deployedRatio = 0.88f
+            seedAmbientParticles()
         }
         state = CharacterState.DANCE_MUSIC_GROOVE
         stateTimer = 0f
@@ -547,23 +632,27 @@ class CompanionOverlayView(
         startAnimationLoop()
     }
 
+    /**
+     * Self-healing Choreographer start: always resets callback so animations can never freeze.
+     */
     private fun startAnimationLoop() {
-        if (!isLoopRunning) {
-            visibility = VISIBLE
-            isLoopRunning = true
-            lastFrameNanos = System.nanoTime()
-            if (!isSensorRegistered && gravitySensor != null) {
-                sensorManager.registerListener(this, gravitySensor, SensorManager.SENSOR_DELAY_GAME)
-                isSensorRegistered = true
-            }
-            Choreographer.getInstance().postFrameCallback(this)
+        visibility = VISIBLE
+        isLoopRunning = true
+        lastFrameNanos = System.nanoTime()
+        if (!isSensorRegistered && gravitySensor != null) {
+            sensorManager.registerListener(this, gravitySensor, SensorManager.SENSOR_DELAY_GAME)
+            isSensorRegistered = true
         }
+        Choreographer.getInstance().removeFrameCallback(this)
+        Choreographer.getInstance().postFrameCallback(this)
     }
 
     fun forceSleepNow() {
         rope.isTipPinned = false
         state = CharacterState.HIDDEN
         isLoopRunning = false
+        comboCount = 0
+        comboDecayTimer = 0f
         if (isSensorRegistered) {
             sensorManager.unregisterListener(this)
             isSensorRegistered = false
@@ -599,8 +688,10 @@ class CompanionOverlayView(
 
     private fun updatePhysicsAndStateMachine(dt: Float) {
         stateTimer += dt
-        if (speechTimer > 0f) {
-            speechTimer = (speechTimer - dt).coerceAtLeast(0f)
+        if (speechTimer > 0f) speechTimer = (speechTimer - dt).coerceAtLeast(0f)
+        if (comboDecayTimer > 0f) {
+            comboDecayTimer = (comboDecayTimer - dt).coerceAtLeast(0f)
+            if (comboDecayTimer == 0f) comboCount = 0
         }
 
         blinkTimer += dt
@@ -625,6 +716,7 @@ class CompanionOverlayView(
 
         rope.step(dt)
         updateParticles(dt)
+        updateAmbientParticles(dt)
 
         val targetFollowX = (-rope.tipVelocityX() * 0.045f).coerceIn(-22f * density, 22f * density)
         val targetFollowY = (-rope.tipVelocityY() * 0.035f).coerceIn(-16f * density, 16f * density)
@@ -689,6 +781,26 @@ class CompanionOverlayView(
                     } else {
                         retreatToPunchHole()
                     }
+                }
+            }
+
+            CharacterState.TRICK_FEED_TREAT -> {
+                val duration = 3.2f
+                val p = (stateTimer / duration).coerceIn(0f, 1f)
+                rope.deployedRatio = 1f
+                charX = rope.tipX()
+                charY = rope.tipY() - abs(sin(stateTimer * 6.5f)) * 12f * density
+                charRotationDeg = sin(stateTimer * 7f) * 14f
+                val happySquash = sin(stateTimer * 13f) * 0.08f
+                scaleX = 1f + happySquash
+                scaleY = 1f - happySquash
+
+                if (Random.nextFloat() < 0.14f) {
+                    emitParticleBurst(charX, charY - 12f * density, 1, 1, Color.parseColor("#FF5C8D"))
+                }
+                if (p >= 1f) {
+                    state = CharacterState.IDLE_HANGING
+                    stateTimer = 0f
                 }
             }
 
@@ -979,7 +1091,6 @@ class CompanionOverlayView(
                 scaleY = 1f - pop
 
                 if (p >= 1f) {
-                    cutoutRingPaint.color = Color.parseColor("#00E5FF")
                     retreatToPunchHole()
                 }
             }
@@ -1046,6 +1157,57 @@ class CompanionOverlayView(
         onCharacterBoundsMoved(charX, charY, state != CharacterState.HIDDEN)
     }
 
+    private fun resolveActiveEnvironment(): AmbientEnvironment {
+        if (currentEnvironment != AmbientEnvironment.AUTO_TIME) return currentEnvironment
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return when {
+            hour in 6..16 -> AmbientEnvironment.SAKURA
+            hour in 17..23 || hour in 0..5 -> AmbientEnvironment.FIREFLIES
+            else -> AmbientEnvironment.SAKURA
+        }
+    }
+
+    private fun updateAmbientParticles(dt: Float) {
+        val env = resolveActiveEnvironment()
+        if (env == AmbientEnvironment.MINIMAL) return
+        if (!ambientInitialized) seedAmbientParticles()
+
+        val maxY = rope.anchorY + rope.totalLengthPx + 140f * density
+        val minX = rope.anchorX - 155f * density
+        val maxX = rope.anchorX + 155f * density
+
+        for (i in 0 until maxAmbient) {
+            ambPhase[i] += dt * 1.6f
+            when (env) {
+                AmbientEnvironment.SAKURA -> {
+                    ambY[i] += ambSpeed[i] * dt
+                    ambX[i] += sin(ambPhase[i]) * 24f * density * dt
+                    if (ambY[i] > maxY) {
+                        ambY[i] = rope.anchorY
+                        ambX[i] = minX + Random.nextFloat() * (maxX - minX)
+                    }
+                }
+                AmbientEnvironment.SNOW -> {
+                    ambY[i] += ambSpeed[i] * 0.8f * dt
+                    ambX[i] += cos(ambPhase[i] * 0.8f) * 14f * density * dt
+                    if (ambY[i] > maxY) {
+                        ambY[i] = rope.anchorY
+                        ambX[i] = minX + Random.nextFloat() * (maxX - minX)
+                    }
+                }
+                AmbientEnvironment.FIREFLIES -> {
+                    ambX[i] += sin(ambPhase[i] * 0.9f) * 18f * density * dt
+                    ambY[i] += cos(ambPhase[i] * 0.7f) * 14f * density * dt
+                    if (ambX[i] < minX || ambX[i] > maxX || ambY[i] < rope.anchorY || ambY[i] > maxY) {
+                        ambX[i] = minX + Random.nextFloat() * (maxX - minX)
+                        ambY[i] = rope.anchorY + Random.nextFloat() * (maxY - rope.anchorY)
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
     private fun updateParticles(dt: Float) {
         for (i in 0 until maxParticles) {
             if (partActive[i]) {
@@ -1071,11 +1233,16 @@ class CompanionOverlayView(
         super.onDraw(canvas)
         if (state == CharacterState.HIDDEN) return
 
+        // 1. Ambient Environment Layer (Sakura, Fireflies, or Snow)
+        drawAmbientEnvironment(canvas)
+
+        // 2. Cutout Portal Glow Ring
         if (state == CharacterState.DESCENDING || state == CharacterState.CLIMBING_UP) {
-            cutoutRingPaint.alpha = (sin(portalScale * PI.toFloat()) * 190).toInt().coerceIn(0, 210)
-            canvas.drawCircle(rope.anchorX, rope.anchorY, 19f * density, cutoutRingPaint)
+            cutoutRingPaint.alpha = (sin(portalScale * PI.toFloat()) * 195).toInt().coerceIn(0, 215)
+            canvas.drawCircle(rope.anchorX, rope.anchorY, 19.5f * density, cutoutRingPaint)
         }
 
+        // 3. Soft Bioluminescent Charging Aura
         if (state == CharacterState.REACT_CHARGING_SURGE) {
             val auraPulse = 1f + sin(stateTimer * 3.8f) * 0.14f
             chargeAuraPaint.alpha = 42
@@ -1084,10 +1251,12 @@ class CompanionOverlayView(
             canvas.drawCircle(charX, charY + 12f * density, 26f * density * auraPulse, chargeAuraPaint)
         }
 
+        // 4. Slingshot Aim Vector
         if (state == CharacterState.DRAGGING_SLINGSHOT && currentStretchRatio > 1.15f) {
             canvas.drawLine(charX, charY, rope.anchorX, rope.anchorY, tensionIndicatorPaint)
         }
 
+        // 5. Studio Braided Rope + Knot Ring
         if (rope.deployedRatio > 0.04f) {
             ropePath.reset()
             ropePath.moveTo(rope.x[0], rope.y[0])
@@ -1110,6 +1279,7 @@ class CompanionOverlayView(
             canvas.drawCircle(tipX, tipY, ropeThicknessPx * 1.15f, cartoonOutlinePaint)
         }
 
+        // 6. Character Rig
         val rig = lottieRig
         if (rig != null && rig.isLoaded) {
             rig.drawAtRopeTip(
@@ -1124,13 +1294,64 @@ class CompanionOverlayView(
             drawStudioCartoonCharacter(canvas)
         }
 
+        // 7. Action Particles
         drawParticles(canvas)
 
+        // 8. Trick Combo Pill (when chaining taps!)
+        if (comboCount >= 2 && comboDecayTimer > 0f && portalScale > 0.5f) {
+            val comboLabel = when {
+                comboCount >= 5 -> "🔥 ${comboCount}x LEGEND!"
+                comboCount >= 3 -> "⚡ ${comboCount}x SUPER!"
+                else -> "✨ ${comboCount}x COMBO!"
+            }
+            canvas.drawText(comboLabel, charX, charY + 46f * density, comboTextPaint)
+        }
+
+        // 9. Cartoon Speech Bubble
         if (speechTimer > 0f && portalScale > 0.4f) {
             drawCartoonSpeechBubble(canvas)
         }
 
+        // 10. State Overlays
         drawStateVfxOverlays(canvas)
+    }
+
+    private fun drawAmbientEnvironment(canvas: Canvas) {
+        val env = resolveActiveEnvironment()
+        if (env == AmbientEnvironment.MINIMAL || !ambientInitialized) return
+
+        val envAlphaScale = portalScale.coerceIn(0f, 1f)
+        for (i in 0 until maxAmbient) {
+            val px = ambX[i]
+            val py = ambY[i]
+            val sz = ambSize[i]
+            when (env) {
+                AmbientEnvironment.SAKURA -> {
+                    ambientPaint.color = Color.parseColor("#FFB3C6")
+                    ambientPaint.alpha = (185 * envAlphaScale).toInt()
+                    canvas.save()
+                    canvas.translate(px, py)
+                    canvas.rotate(ambPhase[i] * 35f)
+                    bodyRect.set(-sz, -sz * 0.55f, sz, sz * 0.55f)
+                    canvas.drawOval(bodyRect, ambientPaint)
+                    canvas.restore()
+                }
+                AmbientEnvironment.FIREFLIES -> {
+                    val glow = ((sin(ambPhase[i] * 2.2f) + 1f) * 0.5f) * envAlphaScale
+                    ambientPaint.color = Color.parseColor("#FFE066")
+                    ambientPaint.alpha = (glow * 90).toInt()
+                    canvas.drawCircle(px, py, sz * 1.7f, ambientPaint)
+                    ambientPaint.alpha = (glow * 235).toInt()
+                    canvas.drawCircle(px, py, sz * 0.65f, ambientPaint)
+                }
+                AmbientEnvironment.SNOW -> {
+                    ambientPaint.color = Color.WHITE
+                    ambientPaint.alpha = (195 * envAlphaScale).toInt()
+                    canvas.drawCircle(px, py, sz * 0.65f, ambientPaint)
+                }
+                else -> Unit
+            }
+        }
     }
 
     private fun drawParticles(canvas: Canvas) {
@@ -1220,9 +1441,111 @@ class CompanionOverlayView(
             CharacterSkin.SHADOW_NINJA -> drawShadowNinja(canvas, r)
             CharacterSkin.ASTRO_BOT -> drawAstroBot(canvas, r)
             CharacterSkin.KITSUNE_SPIRIT -> drawKitsuneSpirit(canvas, r)
+            CharacterSkin.DRACO_DRAGON -> drawDracoDragon(canvas, r)
+        }
+
+        // Unlocked Golden Crown at Bond Level 3+
+        if (hasGoldenCrown) {
+            drawGoldenCrown(canvas, r)
         }
 
         canvas.restore()
+    }
+
+    private fun drawGoldenCrown(canvas: Canvas, r: Float) {
+        val hoverY = -r * 0.68f + sin(stateTimer * 3.5f) * 1.8f * density
+        crownPath.reset()
+        crownPath.moveTo(-r * 0.34f, hoverY)
+        crownPath.lineTo(-r * 0.40f, hoverY - r * 0.34f)
+        crownPath.lineTo(-r * 0.14f, hoverY - r * 0.16f)
+        crownPath.lineTo(0f, hoverY - r * 0.42f)
+        crownPath.lineTo(r * 0.14f, hoverY - r * 0.16f)
+        crownPath.lineTo(r * 0.40f, hoverY - r * 0.34f)
+        crownPath.lineTo(r * 0.34f, hoverY)
+        crownPath.close()
+        canvas.drawPath(crownPath, crownGoldPaint)
+        canvas.drawPath(crownPath, cartoonOutlinePaint)
+    }
+
+    private fun drawDracoDragon(canvas: Canvas, r: Float) {
+        // 1. Flapping Cosmic Dragon Wings
+        val wingFlap = sin(stateTimer * 8.5f) * 16f
+        for (side in listOf(-1f, 1f)) {
+            canvas.save()
+            canvas.translate(side * r * 0.55f, r * 0.55f)
+            canvas.rotate(side * wingFlap)
+            wingPath.reset()
+            wingPath.moveTo(0f, 0f)
+            wingPath.cubicTo(
+                side * r * 0.9f, -r * 0.75f,
+                side * r * 1.45f, -r * 0.15f,
+                side * r * 1.05f, r * 0.55f
+            )
+            wingPath.lineTo(side * r * 0.45f, r * 0.35f)
+            wingPath.close()
+            canvas.drawPath(wingPath, secondaryPaint)
+            canvas.drawPath(wingPath, cartoonOutlinePaint)
+            canvas.restore()
+        }
+
+        // 2. Swishing Dragon Tail with Golden Ember Tip
+        val tailWag = sin(stateTimer * 2.8f) * 10f * density + followThroughX * 0.9f
+        scarfOrTailPath.reset()
+        scarfOrTailPath.moveTo(0f, r * 1.15f)
+        scarfOrTailPath.cubicTo(
+            r * 1.0f, r * 1.4f,
+            r * 1.6f + tailWag, r * 0.65f,
+            r * 1.9f + tailWag, r * 0.25f
+        )
+        tailStrokePaint.strokeWidth = 8.0f * density
+        tailStrokePaint.color = Color.parseColor("#14161F")
+        canvas.drawPath(scarfOrTailPath, tailStrokePaint)
+        tailStrokePaint.strokeWidth = 5.0f * density
+        tailStrokePaint.color = currentSkin.bodyColor
+        canvas.drawPath(scarfOrTailPath, tailStrokePaint)
+
+        // Glowing Star Tip on Tail
+        canvas.drawCircle(r * 1.9f + tailWag, r * 0.25f, 4.5f * density, accentPaint)
+        canvas.drawCircle(r * 1.9f + tailWag, r * 0.25f, 4.5f * density, cartoonOutlinePaint)
+
+        // 3. Chibi Dragon Body + Lilac Belly Scales
+        bodyRect.set(-r * 0.70f, r * 0.42f, r * 0.70f, r * 1.50f)
+        canvas.drawRoundRect(bodyRect, r * 0.52f, r * 0.52f, bodyPaint)
+        canvas.drawRoundRect(bodyRect, r * 0.52f, r * 0.52f, cartoonOutlinePaint)
+
+        bodyRect.set(-r * 0.40f, r * 0.60f, r * 0.40f, r * 1.35f)
+        canvas.drawOval(bodyRect, secondaryPaint)
+
+        // 4. Curved Golden Horns
+        for (side in listOf(-1f, 1f)) {
+            earPath.reset()
+            earPath.moveTo(side * r * 0.28f, -r * 0.36f)
+            earPath.lineTo(side * r * 0.80f, -r * 0.98f)
+            earPath.lineTo(side * r * 0.72f, -r * 0.16f)
+            earPath.close()
+            canvas.drawPath(earPath, accentPaint)
+            canvas.drawPath(earPath, cartoonOutlinePaint)
+        }
+
+        // 5. Rounded Dragon Head + 2.5D Rim Light
+        bodyRect.set(-r * 0.96f, -r * 0.46f, r * 0.96f, r * 0.78f)
+        canvas.drawRoundRect(bodyRect, r * 0.72f, r * 0.72f, bodyPaint)
+
+        bodyRect.set(-r * 0.82f, -r * 0.36f, r * 0.2f, r * 0.35f)
+        canvas.drawArc(bodyRect, 195f, 75f, false, rimLightPaint)
+
+        bodyRect.set(-r * 0.96f, -r * 0.46f, r * 0.96f, r * 0.78f)
+        canvas.drawRoundRect(bodyRect, r * 0.72f, r * 0.72f, cartoonOutlinePaint)
+
+        // 6. Glowing Teal Dragon Eyes + Smile
+        drawStudioEyes(canvas, r, yCenter = r * 0.14f, isCatMouth = true)
+
+        // 7. Claws Gripping Rope Knot
+        val climbHandOffset = if (state == CharacterState.CLIMBING_UP) sin(stateTimer * 9f) * 3.5f * density else 0f
+        canvas.drawCircle(-r * 0.20f, -r * 0.14f + climbHandOffset, r * 0.20f, secondaryPaint)
+        canvas.drawCircle(-r * 0.20f, -r * 0.14f + climbHandOffset, r * 0.20f, cartoonOutlinePaint)
+        canvas.drawCircle(r * 0.20f, -r * 0.14f - climbHandOffset, r * 0.20f, secondaryPaint)
+        canvas.drawCircle(r * 0.20f, -r * 0.14f - climbHandOffset, r * 0.20f, cartoonOutlinePaint)
     }
 
     private fun drawMochiCat(canvas: Canvas, r: Float) {
@@ -1496,7 +1819,8 @@ class CompanionOverlayView(
         val isHappyArc = state == CharacterState.TRICK_BACKFLIP ||
                 state == CharacterState.DANCE_MUSIC_GROOVE ||
                 state == CharacterState.REACT_CHARGING_SURGE ||
-                state == CharacterState.TRICK_TARZAN_SWING
+                state == CharacterState.TRICK_TARZAN_SWING ||
+                state == CharacterState.TRICK_FEED_TREAT
 
         if (isBlinking || isHappyArc) {
             for (side in listOf(-1f, 1f)) {
